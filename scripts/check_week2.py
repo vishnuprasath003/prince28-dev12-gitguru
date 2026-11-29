@@ -36,7 +36,13 @@ def check(
 
 
 def run(cmd: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
+    return subprocess.run(
+        cmd,
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+    )
 
 
 def exists(path: str) -> bool:
@@ -118,7 +124,10 @@ def main() -> int:
     )
     pinned = re.search(r"pymupdf[^ ]*<2", deps) is not None
     check(
-        "D07", "pymupdf is pinned below version 2", pinned, 'uv add "pymupdf>=1.26,<2"'
+        "D07",
+        "pymupdf is pinned below version 2",
+        pinned,
+        'uv add "pymupdf>=1.26,<2"',
     )
     check(
         "D07",
@@ -145,7 +154,7 @@ def main() -> int:
     )
     env_example = text(".env.example")
     names_only = all(
-        re.search(rf"^{name}=[ \t]*$", env_example, flags=re.M)
+        re.search(rf"^{name}=[ \t]*$", env_example, flags=re.MULTILINE)
         for name in ("GEMINI_API_KEY", "GROQ_API_KEY")
     )
     check(
@@ -228,7 +237,8 @@ def main() -> int:
     check(
         "D10",
         "docker-compose.yml has a worker service",
-        re.search(r"^  worker:", text("docker-compose.yml"), flags=re.M) is not None,
+        re.search(r"^  worker:", text("docker-compose.yml"), flags=re.MULTILINE)
+        is not None,
         "D10 Milestone 6",
     )
     report = text("docs/INGEST_REPORT.md")
