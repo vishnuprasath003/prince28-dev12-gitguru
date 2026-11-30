@@ -1,4 +1,4 @@
-"""One job = one document: get the file, parse it, extract its record, store everything.
+"""One job = one document: get the file, parse it, extract its record, cut it into chunks.
 
 A job can run twice (the worker died, or a retry). That is safe, because every step first
 checks what is already in the database: a document is identified by its content hash.
@@ -17,15 +17,16 @@ from arq import Retry
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from gitguru.db.chunks import ChunkRepository
 from gitguru.db.models import Document, IngestItem
+from gitguru.ingest.chunk import chunk_pages
 from gitguru.ingest.fetch import RETRYABLE, HostGate, Robots, Source, fetch_one
 from gitguru.ingest.parse import ParseError, parse_file
 from gitguru.ingest.store import document_id, save_document, save_failure
 from gitguru.llm.extract import document_text, extract, save
 
 logger = logging.getLogger("gitguru.worker")
-
-GITHUB_BLOB = re.compile(r"^https://github\.com/([^/]+/[^/]+)/blob/[^/]+/(.+)$")
+GITHUB_BLOB = re.compile(r"^https://github.com/([^/]+/[^/]+)/blob/[^/]+/(.+)$")
 
 
 class Permanent(Exception):
@@ -108,7 +109,9 @@ async def get_file(
         )
 
     source = Source(
-        raw_url(record), record["source"], record.get("licence") or "unknown"
+        raw_url(record),
+        record["source"],
+        record.get("licence") or "unknown",
     )
 
     result = await fetch_one(
@@ -145,8 +148,8 @@ async def process(
 
     with tempfile.TemporaryDirectory() as folder:
         path = await get_file(record, Path(folder), ctx["http"])
-        record["sha256"] = await asyncio.to_thread(sha256_of, path)
 
+        record["sha256"] = await asyncio.to_thread(sha256_of, path)
         doc_id = document_id(record["sha256"])
 
         document = await session.scalar(
@@ -162,27 +165,29 @@ async def process(
             except ParseError as error:
                 await save_failure(session, record, error)
 
-                # Persist the parse failure before raising Permanent.
-                # The outer rollback must not delete this record.
+                # Preserve the ParseFailure before the Permanent exception
+                # causes the worker to rollback.
                 await session.commit()
 
                 raise Permanent(f"parse: {error.reason}") from error
 
             await save_document(session, record, parsed)
 
+            # Preserve the parsed Document and Pages even if LLM extraction
+            # fails later and the job needs to be retried.
+            await session.commit()
+
             document = await session.scalar(
                 select(Document).where(Document.external_id == doc_id)
             )
-
-            # Persist parsed document and pages before LLM extraction.
-            # If extraction fails, the document should remain stored.
-            await session.commit()
 
             status = "done"
 
     pages = int(document.metadata_.get("pages", 0))
     task = ctx.get("extract")
     note = document.metadata_.get("extract") or {}
+
+    chunks, problem = ChunkRepository(session), ""
 
     if task and (note.get("prompt") != task["version"] or "error" in note):
         await ctx["pace"].wait()
@@ -201,9 +206,27 @@ async def process(
         await save(session, document, result, task["version"])
 
         if result.record is None:
-            raise Permanent(f"extract: {result.errors[-1][:200]}")
+            problem = f"extract: {result.errors[-1][:200]}"
+        else:
+            await chunks.refresh_metadata(document)
 
         status = "done"
+
+    settings = ctx["settings"]
+
+    if not await chunks.exists(document.id, settings.chunk_strategy):
+        pieces = chunk_pages(
+            await chunks.pages(document.id),
+            settings.chunk_strategy,
+            settings.chunk_tokens,
+            settings.chunk_overlap,
+        )
+
+        await chunks.replace(document, settings.chunk_strategy, pieces)
+        status = "done"
+
+    if problem:
+        raise Permanent(problem)
 
     return status, pages
 
@@ -221,6 +244,7 @@ async def ingest_document(ctx: dict, item_id: int) -> str:
         if item.attempts >= max_tries:
             item.status = "failed"
             item.error = f"gave up: started {item.attempts} times and never finished"
+
             await session.commit()
             return "failed"
 
@@ -239,18 +263,24 @@ async def ingest_document(ctx: dict, item_id: int) -> str:
 
         except Exception as error:
             await session.rollback()
+
             reason = f"{type(error).__name__}: {error}"[:500]
 
             if attempt >= max_tries:
-                item.status, item.error = (
-                    "failed",
-                    f"gave up after {attempt} tries: {reason}",
-                )
+                item.status = "failed"
+                item.error = f"gave up after {attempt} tries: {reason}"
+
             else:
-                item.status, item.error = "queued", f"try {attempt} failed: {reason}"
+                item.status = "queued"
+                item.error = f"try {attempt} failed: {reason}"
+
                 await session.commit()
 
-                logger.warning("item %s will be retried: %s", item_id, reason)
+                logger.warning(
+                    "item %s will be retried: %s",
+                    item_id,
+                    reason,
+                )
 
                 raise Retry(defer=attempt * 30) from error
 

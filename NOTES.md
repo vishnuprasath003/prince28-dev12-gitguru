@@ -493,3 +493,75 @@ Manually inspected 5 metadata records from the database.
 ### One thing that went wrong today, and how I fixed it
 
 The worker was interrupted during the kill test. I restarted the worker and checked the job status in the database. The original 20 items were recovered and completed with 19 done, 1 skipped, and 0 failed. I also verified that 957 documents had 957 unique IDs, confirming that duplicate documents were not created.
+
+## D11 · Chunking: two strategies
+
+<!-- chunks:start -->
+| | fixed | structure |
+|---|---|---|
+| Documents | 957 | 957 |
+| Chunks | 4,668 | 4,871 |
+| Parents (bigger context) | 0 | 1,331 |
+| Tokens in all chunks | 1,661,175 | 1,442,610 |
+| Smallest | 24 | 1 |
+| 10% are below | 178 | 73 |
+| Median | 398 | 353 |
+| 90% are below | 399 | 403 |
+| Largest | 400 | 754 |
+| Tiny (under 20 tokens) | 0 | 120 |
+| Over the limit | 0 | 597 |
+| Exact duplicates | 3 | 37 |
+| Document with most chunks | Git User Manual (2%) | Git User Manual (4%) |
+| of kind `code` | 0 | 165 |
+| of kind `list` | 0 | 917 |
+| of kind `table` | 0 | 2 |
+| of kind `text` | 4,668 | 3,787 |
+
+Chunk limit: 400 tokens. Histogram (tokens: chunks):
+
+```
+fixed
+       0-49                                61
+      50-99 #                              171
+    100-199 ##                             297
+    200-299 ##                             229
+    300-399 ############################## 3907
+    400-599                                3
+    600-999                                0
+      1000+                                0
+structure
+       0-49 ####                           317
+      50-99 ####                           350
+    100-199 #######                        562
+    200-299 #######                        544
+    300-399 ############################## 2442
+    400-599 #######                        580
+    600-999 #                              76
+      1000+                                0
+```
+<!-- chunks:end -->
+
+### D11 · My decision
+
+Spot checks (5 per strategy, seed 11). For each: could it answer a question on its own?
+
+| # | Strategy | Document, page | Tokens | Makes sense alone? | Problem (cut table, mid-sentence, no section…) |
+|---|---|---|---:|---|---|
+| 1 | structure | git-fsmonitor--daemon, page 1 | 396 | Yes | Contains command description and useful information. |
+| 2 | structure | Git release notes 2.28.0, page 1 | 377 | Yes | Release-note list items are preserved, but some content may continue beyond the chunk. |
+| 3 | structure | git-unpack-objects, page 1 | 299 | Yes | Command description and options are understandable on their own. |
+| 4 | structure | Summary – Code It Up! – Adding Usage Text, page 8 | 84 | Partially | Understandable, but the chunk is very short and contains limited context. |
+| 5 | structure | Git User Manual – Commit Object, page 39 | 356 | Yes | Explains commit-object fields with meaningful context and section path. |
+| 6 | fixed | guitool, page 1 | 153 | Partially | Starts mid-sentence ("set the REVISION environment variable"); earlier context is missing. |
+| 7 | fixed | Git release notes 1.7.1.1, page 1 | 398 | No | Starts with "segfaulted.", which is clearly a continuation from previous content. |
+| 8 | fixed | reftable, page 9 | 398 | Partially | Starts mid-explanation ("matches the other 64 bytes"); context is missing. |
+| 9 | fixed | Setup and Config, page 1 | 396 | Partially | Starts in the middle of branch-switching explanation; context is incomplete. |
+| 10 | fixed | Git configuration documentation, page 13 | 399 | Partially | Starts in the middle of reflog explanation; the topic's beginning is missing. |
+
+- The chunk that holds the answer to my question 1 ("What is the difference between git merge and git rebase?"): structure chunk **(need to identify actual chunk ID and page)**, fixed chunk **(need to identify actual chunk ID)**. Which one would I rather show the model? **I would rather show the structure chunk because it is more likely to preserve complete topic context.**
+- I chose the **structure** strategy because **it preserves document structure. It produced 165 code chunks and 917 list chunks. In my spot checks, structure chunks were generally understandable on their own, while several fixed chunks started in the middle of sentences or explanations.**
+- Chunk size: **400 tokens**, because **it gives the model enough context while keeping chunks manageable. Structure chunks may exceed the limit when preserving meaningful document structure is more important than strictly enforcing chunk size.**
+
+### One thing that went wrong today, and how I fixed it
+
+While running the chunking scripts, I faced a database connection issue and the process took a very long time. I waited for around 35 minutes before stopping it. I checked the database connection using `uv run alembic current`, which successfully showed the latest migration revision. I then reran the fixed chunking script, and it completed successfully. Finally, I ran `chunk_stats.py` to compare both chunking strategies and verify their statistics.
