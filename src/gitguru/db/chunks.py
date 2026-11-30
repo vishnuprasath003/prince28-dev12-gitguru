@@ -1,5 +1,6 @@
 """All SQL for the chunks table."""
 
+import itertools
 import random
 from typing import Any
 
@@ -121,7 +122,7 @@ class ChunkRepository:
         edges = [*BUCKETS, 10**9]
         histogram = [
             sum(low <= size < high for size in sizes)
-            for low, high in zip(edges, edges[1:], strict=False)
+            for low, high in itertools.pairwise(edges)
         ]
         documents = await self.session.scalar(
             select(func.count(func.distinct(Chunk.document_id))).where(
