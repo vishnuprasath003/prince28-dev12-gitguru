@@ -565,3 +565,32 @@ Spot checks (5 per strategy, seed 11). For each: could it answer a question on i
 ### One thing that went wrong today, and how I fixed it
 
 While running the chunking scripts, I faced a database connection issue and the process took a very long time. I waited for around 35 minutes before stopping it. I checked the database connection using `uv run alembic current`, which successfully showed the latest migration revision. I then reran the fixed chunking script, and it completed successfully. Finally, I ran `chunk_stats.py` to compare both chunking strategies and verify their statistics.
+
+## D12 · Embedding models compared
+
+<!-- embeddings:start -->
+| Model @ size | Hit@5 | MRR | Vectors | MB | ms per question | Best score: answerable (median) | unanswerable (max) |
+|---|---|---|---|---|---|---|---|
+| gemini-embedding-001 @ 768 | 50% | 0.34 | 4,871 | 15.0 | 188 | 0.72 | 0.67 |
+| gemini-embedding-2 @ 768 | 50% | 0.35 | 4,871 | 15.0 | 164 | 0.74 | 0.70 |
+
+Rank of the first right chunk for every question (- = not in the top 20):
+
+| # | Question | gemini-embedding-001 @ 768 | gemini-embedding-2 @ 768 |
+|---|---|---|---|
+| 1 | How can I resolve a merge conflict when merging two branches? | 1 | 1 |
+| 2 | How can I check which commits are available on the remote branch befor | - | 4 |
+| 3 | How do I restore a deleted Git branch? | 8 | 9 |
+| 4 | How can I safely undo a pushed commit without rewriting shared history | 4 | 19 |
+<!-- embeddings:end -->
+
+### D12 · Embeddings
+
+- First full run: 4,834 chunk texts, approximately 303 requests, approximately 90 min. Second run: embedded=0, requests=0 (the cache hit)
+- I chose gemini-embedding-2 at 768 dimensions because MRR was slightly better (0.35 against 0.34) and latency was lower (164 ms against 188 ms) (hit@5 50% against 50%).
+- A question both models got wrong: "How do I restore a deleted Git branch?". Why (both retrieved the relevant chunk, but it ranked 8th and 9th, outside Top 5)
+- Best score of my unanswerable question 6: 0.67 (Gemini 1), 0.70 (Gemini 2). Lowest best score of an answerable one: 0.667 (Gemini 1), 0.728 (Gemini 2).
+
+### One thing that went wrong today, and how I fixed it
+
+Gemini 2 hit HTTP 429 quota limit. I checked the database and found 2,144 cached vectors. After quota became available, I reran it and embedded 866 additional chunks. The cache preserved progress, and the comparison completed successfully.
