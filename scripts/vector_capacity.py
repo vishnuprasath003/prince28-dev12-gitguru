@@ -53,35 +53,53 @@ def block(now: dict, unit: str, full: int, dims: int, usd_inr: float) -> str:
     chunks = per_unit * full
     tokens = now["tokens"] / max(1, now["chunks"]) * chunks
     rupees = tokens / 1e6 * USD_PER_MILLION_TOKENS * usd_inr
+
     lines = [
-        f"Measured today: {now['chunks']:,} chunks from {now[unit]:,} {unit} "
-        f"= {per_unit:.1f} chunks per {unit[:-1]}, {now['tokens']:,} tokens.",
+        (
+            f"Measured today: {now['chunks']:,} chunks from {now[unit]:,} {unit} "
+            f"= {per_unit:.1f} chunks per {unit[:-1]}, {now['tokens']:,} tokens."
+        ),
         "",
         f"| | Today | Full target ({full:,} {unit}) |",
         "|---|---|---|",
         f"| Chunks | {now['chunks']:,} | {chunks:,.0f} |",
-        f"| Vectors at {dims} numbers | {megabytes(now['chunks'], dims):.1f} MB "
-        f"| {megabytes(chunks, dims):.1f} MB |",
-        f"| The same at 3072 numbers | {megabytes(now['chunks'], 3072):.1f} MB "
-        f"| {megabytes(chunks, 3072):.1f} MB |",
-        f"| The same at 256 numbers | {megabytes(now['chunks'], 256):.1f} MB "
-        f"| {megabytes(chunks, 256):.1f} MB |",
-        f"| Embedding everything once, list price | Rs {now['tokens'] / 1e6 * 0.15 * usd_inr:.2f} "
-        f"| Rs {rupees:.2f} |",
+        (
+            f"| Vectors at {dims} numbers | {megabytes(now['chunks'], dims):.1f} MB "
+            f"| {megabytes(chunks, dims):.1f} MB |"
+        ),
+        (
+            f"| The same at 3072 numbers | {megabytes(now['chunks'], 3072):.1f} MB "
+            f"| {megabytes(chunks, 3072):.1f} MB |"
+        ),
+        (
+            f"| The same at 256 numbers | {megabytes(now['chunks'], 256):.1f} MB "
+            f"| {megabytes(chunks, 256):.1f} MB |"
+        ),
+        (
+            f"| Embedding everything once, list price | Rs "
+            f"{now['tokens'] / 1e6 * 0.15 * usd_inr:.2f} "
+            f"| Rs {rupees:.2f} |"
+        ),
         "",
         "Rule: memory = chunks x numbers per vector x 4 bytes. Allow the same again for the index.",
-        f"For 1,000,000 chunks at {dims} numbers: {megabytes(1e6, dims) / 1000:.1f} GB of vectors.",
+        (
+            f"For 1,000,000 chunks at {dims} numbers: "
+            f"{megabytes(1e6, dims) / 1000:.1f} GB of vectors."
+        ),
     ]
+
     return "\n".join(lines)
 
 
 def write(path: Path, text_block: str) -> None:
     text = path.read_text(encoding="utf-8") if path.exists() else "# Capacity\n"
     body = f"{START}\n{text_block}\n{END}"
+
     if START in text and END in text:
         text = text[: text.index(START)] + body + text[text.index(END) + len(END) :]
     else:
         text = text.rstrip("\n") + f"\n\n## Vectors (Day 12)\n\n{body}\n"
+
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
@@ -91,21 +109,26 @@ async def main_async(args: argparse.Namespace) -> int:
     unit, full = (
         ("pages", args.full_pages) if args.full_pages else ("files", args.full_files)
     )
+
     engine = make_engine(settings)
+
     try:
         async with make_sessionmaker(engine)() as session:
             now = await measure(session, settings.chunk_strategy)
     finally:
         await engine.dispose()
+
     if not now["chunks"]:
         print(
             "No chunks yet. Run: uv run python scripts/chunk_corpus.py", file=sys.stderr
         )
         return 1
+
     text_block = block(now, unit, full, settings.embed_dims, settings.usd_inr)
     print(text_block)
     write(Path(args.out), text_block)
     print(f"\nWritten to {args.out} between the vectors markers.")
+
     return 0
 
 
@@ -119,7 +142,8 @@ def main() -> int:
         "--full-files", type=int, help="files in your full corpus target"
     )
     parser.add_argument("--out", default="docs/CAPACITY.md")
-    return asyncio.run(main_async(parser.parse_args()))
+
+    return asyncio.run(main())
 
 
 if __name__ == "__main__":
