@@ -3,6 +3,7 @@ from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
+    UUID,
     Date,
     DateTime,
     ForeignKey,
@@ -14,7 +15,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REAL
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -109,7 +110,7 @@ class LlmCall(Base):
     model: Mapped[str] = mapped_column(String(80))
     purpose: Mapped[str] = mapped_column(String(40), server_default="chat")
     prompt_version: Mapped[str] = mapped_column(String(80), server_default="")
-    status: Mapped[str] = mapped_column(String(10))  # ok or error
+    status: Mapped[str] = mapped_column(String(10))
     error: Mapped[str] = mapped_column(Text, server_default="")
     tokens_in: Mapped[int] = mapped_column(server_default="0")
     tokens_out: Mapped[int] = mapped_column(server_default="0")
@@ -155,7 +156,7 @@ class IngestItem(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
-    job: Mapped[IngestJob] = relationship(back_populates="items")
+    job: Mapped["IngestJob"] = relationship(back_populates="items")
 
 
 class Chunk(Base):
@@ -167,24 +168,20 @@ class Chunk(Base):
     document_id: Mapped[int] = mapped_column(
         ForeignKey("documents.id", ondelete="CASCADE"), index=True
     )
-    # small-to-big: a chunk may point at a bigger chunk of the same section (kind "parent")
     parent_id: Mapped[int | None] = mapped_column(
         ForeignKey("chunks.id", ondelete="CASCADE"), index=True
     )
-    strategy: Mapped[str] = mapped_column(String(20))  # fixed or structure
-    ordinal: Mapped[int]  # position inside the document, in reading order
+    strategy: Mapped[str] = mapped_column(String(20))
+    ordinal: Mapped[int]
     kind: Mapped[str] = mapped_column(String(10), server_default="text")
-    page_no: Mapped[int]  # the page a citation points to
+    page_no: Mapped[int]
     page_end: Mapped[int]
     headings: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
-    # Copied from the document, so that a filtered search never needs a join.
     metadata_: Mapped[dict[str, Any]] = mapped_column(
         "metadata", JSONB, server_default="{}"
     )
     tokens: Mapped[int]
-    sha256: Mapped[str] = mapped_column(
-        String(64), index=True
-    )  # of the text: the cache key
+    sha256: Mapped[str] = mapped_column(String(64), index=True)
     text: Mapped[str] = mapped_column(Text)
 
     __table_args__ = (
@@ -197,4 +194,18 @@ class Chunk(Base):
             postgresql_using="gin",
             postgresql_ops={"metadata": "jsonb_path_ops"},
         ),
+    )
+
+
+class EmbeddingCache(Base):
+    """A vector we already computed: one row per (text, model, size). Never paid for twice."""
+
+    __tablename__ = "embedding_cache"
+
+    sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
+    model: Mapped[str] = mapped_column(String(80), primary_key=True)
+    dims: Mapped[int] = mapped_column(primary_key=True)
+    vector: Mapped[list[float]] = mapped_column(ARRAY(REAL))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
     )

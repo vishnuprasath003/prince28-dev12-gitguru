@@ -9,8 +9,16 @@ from sqlalchemy import func, select
 
 from gitguru.config import Settings
 from gitguru.db.ingest_jobs import IngestRepository
-from gitguru.db.models import Chunk, Document, IngestItem, IngestJob, ParseFailure
+from gitguru.db.models import (
+    Chunk,
+    Document,
+    EmbeddingCache,
+    IngestItem,
+    IngestJob,
+    ParseFailure,
+)
 from gitguru.db.session import make_engine, make_sessionmaker
+from gitguru.ingest.embed import EmbeddingError, FakeEmbedder
 from gitguru.llm.gateway import FakeLLM, LLMError, LLMGateway
 from gitguru.workers.ingest import Pace, ingest_document
 
@@ -33,7 +41,7 @@ async def world(database_url, tmp_path):
     engine = make_engine(settings)
     sessionmaker = make_sessionmaker(engine)
     async with sessionmaker() as session:
-        for table in (Document, ParseFailure, IngestJob):
+        for table in (Document, ParseFailure, IngestJob, EmbeddingCache):
             await session.execute(table.__table__.delete())
         await session.commit()
     (tmp_path / "fees.md").write_text(
@@ -208,18 +216,31 @@ async def test_the_job_cuts_chunks_even_when_extraction_fails_and_updates_them_l
     assert await world["count"](Chunk) == chunks
 
 
-async def test_successful_ingestion_creates_searchable_chunks(world):
+async def test_the_job_embeds_new_chunks_once_and_retries_when_the_provider_is_busy(
+    world,
+):
     ctx, llm = world["ctx"], world["llm"]
-    _, (item_id,) = await world["queue"](world["record"]("fees.md"))
+    ctx["embedder"] = FakeEmbedder()
+    _, (first,) = await world["queue"](world["record"]("fees.md"))
     llm.script = [GOOD]
+    assert await ingest_document(ctx, first) == "done"
+    vectors = await world["count"](EmbeddingCache)
+    assert vectors == await world["count"](Chunk) >= 1
 
-    assert await ingest_document(ctx, item_id) == "done"
+    _, (again,) = await world["queue"](world["record"]("fees.md"))
+    assert (
+        await ingest_document(ctx, again) == "skipped"
+    )  # nothing new: no call, no vector
+    assert (
+        ctx["embedder"].calls == 1 and await world["count"](EmbeddingCache) == vectors
+    )
 
-    assert await world["count"](Document) == 1
-    assert await world["count"](Chunk) >= 1
+    class Busy(FakeEmbedder):
+        async def embed(self, texts, *, query=False):
+            raise EmbeddingError("HTTP 429: quota", 429)
 
-    async with ctx["sessionmaker"]() as session:
-        chunk = await session.scalar(select(Chunk))
-
-    assert chunk.page_no == 1
-    assert chunk.metadata_["kind"] == "circular"
+    ctx["embedder"] = Busy(model="another-model")
+    _, (third,) = await world["queue"](world["record"]("fees.md"))
+    with pytest.raises(Retry):  # a full quota heals by itself: come back later
+        await ingest_document(ctx, third)
+    assert (await world["item"](third)).status == "queued"

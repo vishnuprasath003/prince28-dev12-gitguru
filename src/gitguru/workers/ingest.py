@@ -1,4 +1,4 @@
-"""One job = one document: get the file, parse it, extract its record, cut it into chunks.
+"""One job = one document: get the file, parse it, extract its record, chunk it, embed it.
 
 A job can run twice (the worker died, or a retry). That is safe, because every step first
 checks what is already in the database: a document is identified by its content hash.
@@ -20,13 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from gitguru.db.chunks import ChunkRepository
 from gitguru.db.models import Document, IngestItem
 from gitguru.ingest.chunk import chunk_pages
+from gitguru.ingest.embed import EmbeddingError, embed_chunks
 from gitguru.ingest.fetch import RETRYABLE, HostGate, Robots, Source, fetch_one
 from gitguru.ingest.parse import ParseError, parse_file
 from gitguru.ingest.store import document_id, save_document, save_failure
 from gitguru.llm.extract import document_text, extract, save
 
 logger = logging.getLogger("gitguru.worker")
-GITHUB_BLOB = re.compile(r"^https://github.com/([^/]+/[^/]+)/blob/[^/]+/(.+)$")
+GITHUB_BLOB = re.compile(r"^https://github\.com/([^/]+/[^/]+)/blob/[^/]+/(.+)$")
 
 
 class Permanent(Exception):
@@ -38,41 +39,32 @@ def plan(
 ) -> list[dict]:
     """Which manifest records need a job: downloaded, wanted, and not in the database yet."""
     todo, seen = [], set(done_ids)
-
     for record in records:
         if record.get("status") != "downloaded" or (
             source and record.get("source") != source
         ):
             continue
-
         doc_id = document_id(record["sha256"])
-
         if doc_id in seen:
             continue
-
         seen.add(doc_id)
         todo.append(record)
-
     return todo[:limit] if limit else todo
 
 
 def raw_url(record: dict) -> str:
     """Where a worker without your laptop's files can download this document."""
     match = GITHUB_BLOB.match(record["url"])
-
     if record.get("via") == "git" and match and record.get("commit"):
         return f"https://raw.githubusercontent.com/{match[1]}/{record['commit']}/{match[2]}"
-
     return record["url"]
 
 
 def sha256_of(path: Path) -> str:
     digest = hashlib.sha256()
-
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
-
     return digest.hexdigest()
 
 
@@ -89,7 +81,6 @@ class Pace:
         now = self._clock()
         delay = max(0.0, self._next - now)
         self._next = max(now, self._next) + self._gap
-
         if delay:
             await self._sleep(delay)
 
@@ -99,21 +90,15 @@ async def get_file(
 ) -> Path:
     """The file from disk if it is there; otherwise download it into `folder`."""
     path = Path(record["path"])
-
     if path.is_file():
         return path
-
     if record.get("via") == "manual":
         raise Permanent(
             "downloaded by hand: this file exists only on the laptop that has it"
         )
-
     source = Source(
-        raw_url(record),
-        record["source"],
-        record.get("licence") or "unknown",
+        raw_url(record), record["source"], record.get("licence") or "unknown"
     )
-
     result = await fetch_one(
         client,
         source,
@@ -125,18 +110,14 @@ async def get_file(
         max_attempts=2,
         sleep=sleep,
     )
-
     if result["status"] == "downloaded":
         return folder / result["path"]
-
     problem = f"download {result['status']}: {result.get('error', '')}"
-
     if result["status"] == "blocked" or result.get("http_status") not in {
         None,
         *RETRYABLE,
     }:
         raise Permanent(problem)
-
     raise RuntimeError(problem)
 
 
@@ -145,55 +126,43 @@ async def process(
 ) -> tuple[str, int]:
     """Do the work for one item. Returns (status, pages). Raises to ask for a retry."""
     record = dict(item.record)
-
     with tempfile.TemporaryDirectory() as folder:
         path = await get_file(record, Path(folder), ctx["http"])
-
         record["sha256"] = await asyncio.to_thread(sha256_of, path)
         doc_id = document_id(record["sha256"])
-
         document = await session.scalar(
             select(Document).where(Document.external_id == doc_id)
         )
-
         status = "skipped"
-
         if document is None:
             try:
                 parsed = await asyncio.to_thread(parse_file, path)
-
             except ParseError as error:
                 await save_failure(session, record, error)
 
-                # Preserve the ParseFailure before the Permanent exception
-                # causes the worker to rollback.
+                # FIX 1: Preserve ParseFailure before Permanent triggers rollback.
                 await session.commit()
 
                 raise Permanent(f"parse: {error.reason}") from error
 
             await save_document(session, record, parsed)
 
-            # Preserve the parsed Document and Pages even if LLM extraction
-            # fails later and the job needs to be retried.
+            # FIX 2: Preserve the parsed Document/Pages if extraction later fails.
             await session.commit()
 
             document = await session.scalar(
                 select(Document).where(Document.external_id == doc_id)
             )
-
             status = "done"
 
     pages = int(document.metadata_.get("pages", 0))
     task = ctx.get("extract")
     note = document.metadata_.get("extract") or {}
-
     chunks, problem = ChunkRepository(session), ""
 
     if task and (note.get("prompt") != task["version"] or "error" in note):
         await ctx["pace"].wait()
-
         text = await document_text(session, document, task["chars"])
-
         result = await extract(
             ctx["gateway"],
             task["schema"],
@@ -202,7 +171,6 @@ async def process(
             document.title,
             text,
         )
-
         await save(session, document, result, task["version"])
 
         if result.record is None:
@@ -221,9 +189,26 @@ async def process(
             settings.chunk_tokens,
             settings.chunk_overlap,
         )
-
         await chunks.replace(document, settings.chunk_strategy, pieces)
         status = "done"
+
+    embedder = ctx.get("embedder")
+
+    if embedder:
+        try:
+            made = await embed_chunks(
+                session,
+                embedder,
+                settings.chunk_strategy,
+                batch=settings.embed_batch,
+                pace=ctx.get("embed_pace"),
+                document_id=document.id,
+            )
+        except EmbeddingError as error:
+            if error.status in (400, 401, 403, 404):
+                raise Permanent(f"embed: {error}") from error
+            raise
+        status = "done" if made["embedded"] else status
 
     if problem:
         raise Permanent(problem)
@@ -244,13 +229,11 @@ async def ingest_document(ctx: dict, item_id: int) -> str:
         if item.attempts >= max_tries:
             item.status = "failed"
             item.error = f"gave up: started {item.attempts} times and never finished"
-
             await session.commit()
             return "failed"
 
         item.status, item.attempts = "running", item.attempts + 1
         attempt = item.attempts
-
         await session.commit()
 
         try:
@@ -263,29 +246,22 @@ async def ingest_document(ctx: dict, item_id: int) -> str:
 
         except Exception as error:
             await session.rollback()
-
             reason = f"{type(error).__name__}: {error}"[:500]
 
             if attempt >= max_tries:
-                item.status = "failed"
-                item.error = f"gave up after {attempt} tries: {reason}"
-
+                item.status, item.error = (
+                    "failed",
+                    f"gave up after {attempt} tries: {reason}",
+                )
             else:
-                item.status = "queued"
-                item.error = f"try {attempt} failed: {reason}"
-
+                item.status, item.error = "queued", f"try {attempt} failed: {reason}"
                 await session.commit()
 
-                logger.warning(
-                    "item %s will be retried: %s",
-                    item_id,
-                    reason,
-                )
+                logger.warning("item %s will be retried: %s", item_id, reason)
 
                 raise Retry(defer=attempt * 30) from error
 
         await session.commit()
-
         logger.info("item %s %s", item_id, item.status)
 
         return item.status
